@@ -77,9 +77,11 @@ export async function downloadImageAsBase64(url: string): Promise<string> {
   return `${b64}`
 }
 
+export class NotLoggedInError extends Error {}
+
 export async function throwIfNotLoggedIn(page: puppeteer.Page): Promise<void> {
   const isLoginPage = (await page.$('#ap_email')) !== null || (await page.$('#signInSubmit')) !== null
   if (isLoginPage) {
-    throw new Error('You need to be logged in to access this feature. Please log in to Amazon first and then try again.')
+    throw new NotLoggedInError('You need to be logged in to access this feature. Please log in to Amazon first and then try again.')
   }
 }

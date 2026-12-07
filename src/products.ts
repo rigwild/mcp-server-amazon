@@ -2,7 +2,7 @@ import * as cheerio from 'cheerio'
 import fs from 'fs'
 import puppeteer from 'puppeteer'
 import { USE_MOCKS, EXPORT_LIVE_SCRAPING_FOR_MOCKS, getAmazonDomain } from './config.js'
-import { createBrowserAndPage, getTimestamp, throwIfNotLoggedIn } from './utils.js'
+import { createBrowserAndPage, getTimestamp, NotLoggedInError, throwIfNotLoggedIn } from './utils.js'
 
 const __dirname = new URL('.', import.meta.url).pathname
 
@@ -351,5 +351,204 @@ function extractSearchResultSingleProductData($: cheerio.CheerioAPI, $item: chee
     isPrimeEligible,
     deliveryInfo,
     productUrl,
+  }
+}
+
+// ##################################
+// Product Variants
+// ##################################
+
+export const VARIANTS_DEFAULT_LIMIT = 5
+export const VARIANTS_MAX_LIMIT = 15
+
+interface DeliveryOption {
+  time?: string
+  price?: string
+  cutoff?: string
+}
+
+interface ProductVariant {
+  asin: string
+  dimensions: Record<string, string>
+  price?: string
+  availability?: string
+  delivery?: DeliveryOption
+  fastestDelivery?: DeliveryOption
+  url: string
+  error?: string
+}
+
+interface ProductVariantsResult {
+  parentAsin: string
+  dimensionNames: string[]
+  totalVariants: number
+  matched: number
+  fetched: number
+  skipped: number
+  variants: ProductVariant[]
+  /** Only when filters matched nothing: the values each dimension offers, so the caller can suggest one */
+  availableValues?: Record<string, string[]>
+}
+
+/** A captcha, bot check or error page has no product title */
+export const isProductPage = ($: cheerio.CheerioAPI) => $('#productTitle').length > 0
+
+function parseJsonOrUndefined<T>(text: string | undefined): T | undefined {
+  if (!text) return undefined
+  try {
+    return JSON.parse(text)
+  } catch {
+    return undefined
+  }
+}
+
+/** Parse the variation ("twister") data embedded in a product page: child ASIN -> dimension values. */
+export function parseVariantMap(html: string): { dimensionNames: string[]; variants: { asin: string; values: string[] }[] } | null {
+  const valuesIndex = html.indexOf('"dimensionValuesDisplayData"')
+  if (valuesIndex < 0) return null
+  // Search only the script that holds the twister data: keys like "dimensions" also appear in unrelated scripts
+  const scriptStart = html.lastIndexOf('<script', valuesIndex)
+  const scriptEnd = html.indexOf('</script>', valuesIndex)
+  const twister = html.slice(Math.max(scriptStart, 0), scriptEnd < 0 ? html.length : scriptEnd)
+  // shortcut: regex stops at the first "}", breaks if a size/color value contains "}"; upgrade to a JSON scanner if that ever happens
+  const valuesMatch = twister.match(/"dimensionValuesDisplayData"\s*:\s*(\{[^}]*\})/)
+  if (!valuesMatch) return null
+  let values: Record<string, string[]>
+  try {
+    values = JSON.parse(valuesMatch[1])
+  } catch (error: any) {
+    throw new Error(`Could not parse variation data on the product page: ${error.message}`)
+  }
+  // Names are labels only: if they don't parse, fall back to dimension1/dimension2 instead of failing
+  let dimensionNames = parseJsonOrUndefined<string[]>(twister.match(/"dimensionsDisplay"\s*:\s*(\[[^\]]*\])/)?.[1]) ?? []
+  // amazon.com pages have no dimensionsDisplay: map dimension keys (size_name) through variationDisplayLabels (Size)
+  const keys = parseJsonOrUndefined<string[]>(twister.match(/"dimensions"\s*:\s*(\[[^\]]*\])/)?.[1])
+  const labels = parseJsonOrUndefined<Record<string, string>>(twister.match(/"variationDisplayLabels"\s*:\s*(\{[^}]*\})/)?.[1])
+  if (dimensionNames.length === 0 && keys && labels) {
+    dimensionNames = keys.map(key => labels[key] ?? key)
+  }
+  return { dimensionNames, variants: Object.entries(values).map(([asin, values]) => ({ asin, values })) }
+}
+
+/** Parse price, stock and delivery from a child (single variation) product page. */
+export function parseChildOffer($: cheerio.CheerioAPI): Pick<ProductVariant, 'price' | 'availability' | 'delivery' | 'fastestDelivery'> {
+  const price =
+    $('#corePrice_feature_div .a-offscreen').first().text().trim() || $('.apexPriceToPay .a-offscreen').first().text().trim() || undefined
+  // #availability also holds a <script type="a-state"> with page JSON; keep only the visible text
+  const availability = $('#availability').clone().find('script, style').remove().end().text().replace(/\s+/g, ' ').trim() || undefined
+  // Only the main offer's delivery box: the used-item offer elsewhere on the page has its own, unrelated delivery date
+  const scope = $('#deliveryBlockContainer').length > 0 ? '#deliveryBlockContainer ' : ''
+  const options = $(`${scope}[data-csa-c-delivery-time]`)
+    .toArray()
+    .map(el => ({
+      time: $(el).attr('data-csa-c-delivery-time') || undefined,
+      price: $(el).attr('data-csa-c-delivery-price') || undefined,
+      cutoff: $(el).attr('data-csa-c-delivery-cutoff') || undefined,
+    }))
+  // Amazon shows the primary delivery first and, when offered, a faster paid/Prime option after it.
+  // It also renders hidden copies of the primary that differ only in the "Order within" cutoff, so compare time and price only.
+  const primary = options[0]
+  const fastest = options.find(o => o.time !== primary?.time || o.price !== primary?.price)
+  return { price, availability, delivery: primary, fastestDelivery: fastest }
+}
+
+/** Keep variants whose dimension matches the filter: exact (case-insensitive) match wins, else substring. */
+export function filterVariants(
+  variants: { asin: string; values: string[] }[],
+  dimensionNames: string[],
+  filter: string | undefined,
+  dimensionPattern: RegExp
+) {
+  if (!filter) return variants
+  const wanted = filter.trim().toLowerCase()
+  // A dimension named exactly "Size" beats e.g. "Special Size" or "Size Name"
+  const exactName = new RegExp(`^(?:${dimensionPattern.source})$`, 'i')
+  let index = dimensionNames.findIndex(name => exactName.test(name.trim()))
+  if (index < 0) index = dimensionNames.findIndex(name => dimensionPattern.test(name))
+  // If the page doesn't name a matching dimension, search all values
+  const candidates = (v: { values: string[] }) => (index >= 0 ? [v.values[index] ?? ''] : v.values).map(s => s.toLowerCase())
+  const exact = variants.filter(v => candidates(v).some(s => s === wanted))
+  return exact.length > 0 ? exact : variants.filter(v => candidates(v).some(s => s.includes(wanted)))
+}
+
+export async function getProductVariants(
+  asin: string,
+  options: { size?: string; color?: string; limit?: number } = {}
+): Promise<ProductVariantsResult> {
+  if (!asin || asin.length !== 10) {
+    throw new Error('Invalid ASIN provided. ASIN should be a 10-character string.')
+  }
+  const limit = Math.min(Math.max(1, Math.floor(options.limit ?? VARIANTS_DEFAULT_LIMIT)), VARIANTS_MAX_LIMIT)
+  const domain = getAmazonDomain()
+  // /-/en/ keeps availability and delivery text in English on non-English stores, as on the parent page
+  const childUrl = (childAsin: string) => `https://www.${domain}/-/en/dp/${childAsin}?th=1&psc=1`
+
+  // One browser for the parent and every child page; launching per page is the slow part
+  const session = USE_MOCKS ? null : await createBrowserAndPage()
+  try {
+    const loadHtml = async (url: string, timeout: number) => {
+      if (!session) return fs.readFileSync(`${__dirname}/../mocks/getProductDetails.html`, 'utf-8')
+      console.error(`[INFO][get-product-variants] Fetching ${url}`)
+      await session.page.goto(url, { waitUntil: 'domcontentloaded', timeout })
+      await throwIfNotLoggedIn(session.page)
+      // Price/stock/delivery are server-rendered; give the buy box a moment without waiting for network idle
+      await session.page.waitForSelector('#availability, [data-csa-c-delivery-time]', { timeout: 5000 }).catch(() => {})
+      return session.page.content()
+    }
+
+    const parentHtml = await loadHtml(`https://www.${domain}/-/en/gp/product/${asin}`, 30000)
+    const map = parseVariantMap(parentHtml)
+    if (!map) {
+      // No twister data on a bot check or error page doesn't mean "no variations"
+      if (!isProductPage(cheerio.load(parentHtml))) {
+        throw new Error(`The product page for ${asin} did not load (Amazon bot check, or the ASIN does not exist). Try again once.`)
+      }
+      return { parentAsin: asin, dimensionNames: [], totalVariants: 0, matched: 0, fetched: 0, skipped: 0, variants: [] }
+    }
+    const dimensionName = (i: number) => map.dimensionNames[i] ?? `dimension${i + 1}`
+
+    let matched = filterVariants(map.variants, map.dimensionNames, options.size, /size/i)
+    matched = filterVariants(matched, map.dimensionNames, options.color, /colou?r/i)
+    const selected = matched.slice(0, limit)
+
+    const variants: ProductVariant[] = []
+    for (const v of selected) {
+      const dimensions = Object.fromEntries(v.values.map((value, i) => [dimensionName(i), value]))
+      const url = childUrl(v.asin)
+      try {
+        const $ = cheerio.load(await loadHtml(url, 20000))
+        if (!isProductPage($)) throw new Error('The variation page did not load (Amazon bot check). Try again once.')
+        variants.push({ asin: v.asin, dimensions, ...parseChildOffer($), url })
+      } catch (error: any) {
+        // An expired login fails every remaining page: stop now with one clear error
+        if (error instanceof NotLoggedInError) throw error
+        // One slow or blocked child page shouldn't lose the others
+        console.error(`[ERROR][get-product-variants] Failed to fetch ${v.asin}:`, error)
+        variants.push({ asin: v.asin, dimensions, url, error: error.message })
+      }
+    }
+
+    const availableValues =
+      matched.length === 0
+        ? Object.fromEntries(
+            (map.variants[0]?.values ?? []).map((_, i) => [dimensionName(i), [...new Set(map.variants.map(v => v.values[i] ?? ''))]])
+          )
+        : undefined
+
+    console.error(
+      `[INFO][get-product-variants] ${asin}: ${map.variants.length} variants, ${matched.length} matched, ${variants.length} fetched`
+    )
+    return {
+      parentAsin: asin,
+      dimensionNames: map.dimensionNames,
+      totalVariants: map.variants.length,
+      matched: matched.length,
+      fetched: variants.length,
+      skipped: matched.length - variants.length,
+      variants,
+      availableValues,
+    }
+  } finally {
+    await session?.browser.close()
   }
 }
