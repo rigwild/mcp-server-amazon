@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import * as cheerio from 'cheerio'
-import { filterVariants, parseChildOffer, parseVariantMap } from './products.js'
+import { filterVariants, isProductPage, parseChildOffer, parseVariantMap } from './products.js'
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url))
 const html = fs.readFileSync(`${__dirname}/../mocks/getProductDetails.html`, 'utf-8')
@@ -31,6 +31,20 @@ const usMap = parseVariantMap(
 )
 assert.deepEqual(usMap?.dimensionNames, ['Size', 'Color'])
 assert.deepEqual(usMap?.variants, [{ asin: 'B0FX2QC35K', values: ['XX-Large', 'Brown - Pumpkin & Turkey'] }])
+// An unrelated script earlier on the page with its own "dimensions" key must not be used
+const scoped = parseVariantMap(
+  '<script>var box = {"dimensions" : ["length","width"]};</script>' +
+    '<script>var twister = {"dimensions" : ["size_name","color_name"], "variationDisplayLabels" : {"size_name":"Size","color_name":"Color"},' +
+    ' "dimensionValuesDisplayData" : {"B0FX2QC35K":["XX-Large","Brown"]}};</script>'
+)
+assert.deepEqual(scoped?.dimensionNames, ['Size', 'Color'], 'names come from the twister script only')
+// Unparseable names don't fail the call: values still return, names fall back to empty
+const badNames = parseVariantMap('"dimensionsDisplay" : [oops], "dimensionValuesDisplayData" : {"B0FX2QC35K":["XX-Large","Brown"]}')
+assert.deepEqual(badNames, { dimensionNames: [], variants: [{ asin: 'B0FX2QC35K', values: ['XX-Large', 'Brown'] }] })
+
+// Product page detection: a bot check page has no #productTitle
+assert.equal(isProductPage(cheerio.load(html)), true)
+assert.equal(isProductPage(cheerio.load('<html><form action="/errors/validateCaptcha"></form></html>')), false)
 
 // Filters: exact match wins over substring
 const size48 = filterVariants(map.variants, map.dimensionNames, '48 eu', /size/i)
@@ -81,6 +95,22 @@ assert.equal(repeated.delivery?.time, 'Today 3 PM - 6 PM')
 assert.equal(repeated.fastestDelivery, undefined, 'identical second option is dropped')
 const twoOptions = parseChildOffer(cheerio.load(deliverySpan('Saturday, November 28', 'FREE') + deliverySpan('Tomorrow, November 26', '$5.99')))
 assert.deepEqual(twoOptions.fastestDelivery, { time: 'Tomorrow, November 26', price: '$5.99', cutoff: undefined })
+// Live layout: the main box holds a visible and a hidden copy of the same delivery (only the cutoff differs),
+// and the used-item offer outside the box has its own date
+const cutoffSpan = (time: string, price: string, cutoff: string) =>
+  `<span data-csa-c-delivery-time="${time}" data-csa-c-delivery-price="${price}" data-csa-c-delivery-cutoff="${cutoff}"></span>`
+const liveDelivery = parseChildOffer(
+  cheerio.load(
+    '<div id="deliveryBlockContainer">' +
+      cutoffSpan('Saturday, November 28', 'FREE', 'Order within 3 hrs 12 mins') +
+      cutoffSpan('Saturday, November 28', 'FREE', '') +
+      '</div><div id="usedBuyBox">' +
+      cutoffSpan('Monday, November 30', 'FREE', '') +
+      '</div>'
+  )
+)
+assert.equal(liveDelivery.delivery?.time, 'Saturday, November 28')
+assert.equal(liveDelivery.fastestDelivery, undefined, 'hidden copy and used-item date are not a faster option')
 console.log('Child offer parsed from mock:', JSON.stringify(offer, null, 2))
 
 console.log(`✅ getProductVariants offline tests passed (${map.variants.length} variants in mock)`)

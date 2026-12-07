@@ -349,6 +349,15 @@ server.tool(
       }
     }
 
+    if (result.matched === 0 && result.availableValues) {
+      const options = Object.entries(result.availableValues)
+        .map(([name, values]) => `${name}: ${values.join(', ')}`)
+        .join('\n')
+      return {
+        content: [{ type: 'text', text: `No variation of ${asin} matches the size/color filter. Available values:\n${options}` }],
+      }
+    }
+
     return {
       content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
     }
