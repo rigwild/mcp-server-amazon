@@ -11,8 +11,13 @@ export const IS_BROWSER_VISIBLE = false
 /** Use local mock files instead of live scraping */
 export const USE_MOCKS = false
 
-/** Export live scraping HTML to mocks for future use */
-export const EXPORT_LIVE_SCRAPING_FOR_MOCKS = true
+/**
+ * Export live scraping HTML to mocks for future use.
+ * Off by default: the exported HTML contains live account data (order history,
+ * delivery addresses, cart contents) and writing it to disk on every call is
+ * unnecessary outside of test-fixture work.
+ */
+export const EXPORT_LIVE_SCRAPING_FOR_MOCKS = false
 
 export const COOKIES_FILE_PATH = path.join(__dirname, '..', 'amazonCookies.json')
 /**
