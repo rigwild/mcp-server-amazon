@@ -72,7 +72,6 @@ The server requires Amazon cookies for authentication:
 5. `add-to-cart`: Add items to cart
 6. `remove-from-cart`: Remove a single item from the cart by ASIN (leaves other items untouched)
 7. `clear-cart`: Remove all items from cart
-8. `perform-purchase`: Complete purchase (mock mode only)
 
 ## Testing Approach
 
